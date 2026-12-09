@@ -1,4 +1,7 @@
-use std::sync::{Arc, OnceLock};
+use std::{
+	os::unix::fs::{FileTypeExt, MetadataExt},
+	sync::{Arc, OnceLock},
+};
 
 use bevy::{
 	app::Plugin,
@@ -35,14 +38,39 @@ pub struct VulkanoContext {
 }
 impl VulkanoContext {
 	pub fn get_drm_render_node_id(&self) -> Option<u64> {
+		if let Some(path) = std::env::var_os("STARDUST_DRM_SYNC_NODE") {
+			let device = std::fs::metadata(path).expect("cannot inspect STARDUST_DRM_SYNC_NODE");
+			assert!(
+				device.file_type().is_char_device(),
+				"STARDUST_DRM_SYNC_NODE must be a DRM render device"
+			);
+			return Some(device.rdev());
+		}
 		let props = self.phys_dev.properties();
+		let (Some(major), Some(minor)) = (props.render_major, props.render_minor) else {
+			return system_drm_render_node_id();
+		};
 		// Create dev_t from the primary node major/minor numbers
-		let major = props.render_major? as u64;
-		let minor = props.render_minor? as u64;
+		let major = major as u64;
+		let minor = minor as u64;
 		// On Linux, dev_t is created with makedev(major, minor)
 		// which is ((major & 0xfffff000) << 32) | ((major & 0xfff) << 8) | (minor & 0xff)
 		Some(((major & 0xfffff000) << 32) | ((major & 0xfff) << 8) | (minor & 0xff))
 	}
+}
+
+fn system_drm_render_node_id() -> Option<u64> {
+	let mut nodes = std::fs::read_dir("/dev/dri")
+		.ok()?
+		.filter_map(Result::ok)
+		.filter(|entry| entry.file_name().to_string_lossy().starts_with("renderD"))
+		.collect::<Vec<_>>();
+	nodes.sort_by_key(|entry| entry.file_name());
+	nodes
+		.into_iter()
+		.filter_map(|entry| entry.metadata().ok())
+		.find(|metadata| metadata.file_type().is_char_device())
+		.map(|metadata| metadata.rdev())
 }
 
 pub struct VulkanoPlugin;
