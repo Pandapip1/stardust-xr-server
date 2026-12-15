@@ -74,6 +74,10 @@ fn spawn_text(
 		if let Some(entity) = text.entity.lock().take() {
 			cmds.entity(*entity).despawn();
 		}
+		let text_string = text.text.lock().clone();
+		if text_string.is_empty() {
+			continue;
+		}
 		let style = text.data.lock();
 		let old_db = text.font_path.clone().map(|p| {
 			let db = font_registry.get(p);
@@ -91,7 +95,6 @@ fn spawn_text(
 			YAlign::Center => VerticalAlign::Middle,
 			YAlign::Bottom => VerticalAlign::Bottom,
 		});
-		let text_string = text.text.lock().clone();
 		let max_width = style.bounds.as_ref().map(|v| v.bounds.x);
 		let max_height = style.bounds.as_ref().map(|v| v.bounds.y);
 		let horizontal_anchor_point = style
@@ -249,5 +252,48 @@ impl TextInterfaceHandler for TextInterface {
 		info!(?text, "creating text");
 		let text = Text::new(spatial, text, style, self.base_prefixes());
 		Ok(text.into_proxy())
+	}
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+	use crate::{core::log_capture::warnings_during, nodes::spatial::SpatialObject};
+	use bevy::ecs::system::RunSystemOnce;
+	use stardust_xr_protocol::types::rgba_linear;
+
+	#[test]
+	fn empty_text_updates_without_errors() {
+		let runtime = tokio::runtime::Runtime::new().unwrap();
+		let _runtime = runtime.enter();
+		let mut app = App::new();
+		app.add_plugins((MinimalPlugins, AssetPlugin::default(), MeshTextPlugin));
+		app.init_asset::<Mesh>();
+		app.init_asset::<BevyMaterial>();
+		app.init_resource::<MaterialRegistry>();
+		let spatial = SpatialObject::new(None, Mat4::IDENTITY);
+		spatial
+			.handler()
+			.set_entity(EntityHandle::new(app.world_mut().spawn_empty().id()));
+		let text = Arc::new(Text {
+			spatial: spatial.handler().clone(),
+			font_path: None,
+			entity: Mutex::new(None),
+			text: Mutex::new(String::new()),
+			data: Mutex::new(TextStyle {
+				character_height: 0.1,
+				color: rgba_linear!(1.0, 1.0, 1.0, 1.0),
+				text_align_x: XAlign::Center,
+				text_align_y: YAlign::Center,
+				font: None,
+				bounds: None,
+			}),
+			dirty: AtomicBool::new(true),
+		});
+		TEXT_REGISTRY.add_raw(&text);
+
+		let (result, warnings) = warnings_during(|| app.world_mut().run_system_once(spawn_text));
+		result.unwrap();
+		assert_eq!(warnings, Vec::<String>::new());
 	}
 }
