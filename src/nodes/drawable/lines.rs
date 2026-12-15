@@ -10,12 +10,15 @@ use crate::{
 };
 use bevy::{
 	asset::{AssetEvents, RenderAssetUsages, weak_handle},
-	pbr::{ExtendedMaterial, MaterialExtension},
+	pbr::{ExtendedMaterial, MaterialExtension, MaterialExtensionKey, MaterialExtensionPipeline},
 	prelude::*,
 	render::{
-		mesh::{Indices, PrimitiveTopology, VertexAttributeValues},
+		mesh::{Indices, MeshVertexBufferLayoutRef, PrimitiveTopology, VertexAttributeValues},
 		primitives::Aabb,
-		render_resource::{AsBindGroup, ShaderRef},
+		render_resource::{
+			AsBindGroup, ColorWrites, RenderPipelineDescriptor, ShaderDefVal, ShaderRef,
+			SpecializedMeshPipelineError,
+		},
 		view::VisibilitySystems,
 	},
 };
@@ -57,6 +60,24 @@ impl MaterialExtension for LineExtension {
 
 	fn alpha_mode() -> Option<AlphaMode> {
 		Some(AlphaMode::Blend)
+	}
+
+	fn specialize(
+		_pipeline: &MaterialExtensionPipeline,
+		descriptor: &mut RenderPipelineDescriptor,
+		_layout: &MeshVertexBufferLayoutRef,
+		_key: MaterialExtensionKey<Self>,
+	) -> Result<(), SpecializedMeshPipelineError> {
+		if let Some(fragment) = descriptor.fragment.as_mut()
+			&& fragment
+				.shader_defs
+				.contains(&ShaderDefVal::Bool("OIT_ENABLED".into(), true))
+		{
+			for target in fragment.targets.iter_mut().flatten() {
+				target.write_mask = ColorWrites::empty();
+			}
+		}
+		Ok(())
 	}
 }
 
