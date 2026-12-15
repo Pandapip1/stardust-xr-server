@@ -1,7 +1,7 @@
 use crate::core::registry::Registry;
 use crate::nodes::ProxyExt;
 use crate::nodes::spatial::{Spatial, SpatialObject};
-use crate::{DbusConnection, impl_proxy, interface};
+use crate::{impl_proxy, interface};
 use bevy::app::{Plugin, Update};
 use bevy::asset::Assets;
 use bevy::color::Color;
@@ -26,18 +26,15 @@ use std::fmt::Debug;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 
-pub struct FieldDebugGizmoPlugin;
+pub fn field_debug_gizmos() -> (FieldDebugGizmos, FieldDebugGizmoPlugin) {
+	let (state, enabled) = tokio::sync::watch::channel(false);
+	(FieldDebugGizmos { state }, FieldDebugGizmoPlugin(enabled))
+}
+
+pub struct FieldDebugGizmoPlugin(tokio::sync::watch::Receiver<bool>);
 impl Plugin for FieldDebugGizmoPlugin {
 	fn build(&self, app: &mut bevy::app::App) {
-		let (tx, rx) = tokio::sync::watch::channel(false);
-		let conn = app.world().resource::<DbusConnection>().0.clone();
-		tokio::spawn(async move {
-			_ = conn
-				.object_server()
-				.at("/org/stardustxr/Server", FieldDebugGizmos { state: tx })
-				.await;
-		});
-		app.insert_resource(FieldDebugGizmosEnabled(rx));
+		app.insert_resource(FieldDebugGizmosEnabled(self.0.clone()));
 		app.init_resource::<FieldGizmoState>();
 		app.add_systems(Update, sync_field_gizmos);
 	}
@@ -459,7 +456,7 @@ fn chain_segments(segments: Vec<(Vec3A, Vec3A)>) -> Vec<Vec<Vec3A>> {
 	chains
 }
 
-struct FieldDebugGizmos {
+pub struct FieldDebugGizmos {
 	state: tokio::sync::watch::Sender<bool>,
 }
 

@@ -84,7 +84,7 @@ use crate::{
 			dmatex::DmatexPlugin, lines::LinesNodePlugin, model::ModelNodePlugin, sky::SkyPlugin,
 			text::TextNodePlugin,
 		},
-		fields::FieldDebugGizmoPlugin,
+		fields::{FieldDebugGizmoPlugin, FieldDebugGizmos, field_debug_gizmos},
 	},
 	objects::{
 		hmd::HmdPlugin,
@@ -234,15 +234,15 @@ async fn main() -> Result<AppExit, JoinError> {
 		);
 	}
 
-	let dbus_connection = zbus::conn::Builder::session()
-		.unwrap()
-		.replace_existing_names(false)
-		.allow_name_replacements(false)
-		.name(format!("org.stardustxr.Server.{}", instance))
-		.expect("Another instance of the server is running with the same STARDUST_INSTANCE")
-		.build()
-		.await
-		.expect("Could not open dbus session");
+	let (field_debug_gizmos, field_debug_gizmo_plugin) = field_debug_gizmos();
+	let dbus_connection = server_dbus(
+		zbus::conn::Builder::session().unwrap(),
+		&instance,
+		field_debug_gizmos,
+	)
+	.build()
+	.await
+	.expect("Could not open dbus session");
 
 	let ready_notifier = Arc::new(Notify::new());
 	let io_loop = tokio::task::spawn_blocking({
@@ -250,7 +250,15 @@ async fn main() -> Result<AppExit, JoinError> {
 		let project_dirs = project_dirs.clone();
 		let cli_args = cli_args.clone();
 		let dbus_connection = dbus_connection.clone();
-		move || bevy_loop(ready_notifier, project_dirs, cli_args, dbus_connection)
+		move || {
+			bevy_loop(
+				ready_notifier,
+				project_dirs,
+				cli_args,
+				dbus_connection,
+				field_debug_gizmo_plugin,
+			)
+		}
 	});
 	ready_notifier.notified().await;
 	let mut startup_children = project_dirs
@@ -291,11 +299,26 @@ pub fn vk_device_exts() -> Vec<&'static std::ffi::CStr> {
 	}
 	exts
 }
+fn server_dbus(
+	builder: zbus::conn::Builder<'static>,
+	instance: &str,
+	field_debug_gizmos: FieldDebugGizmos,
+) -> zbus::conn::Builder<'static> {
+	builder
+		.serve_at("/org/stardustxr/Server", field_debug_gizmos)
+		.unwrap()
+		.replace_existing_names(false)
+		.allow_name_replacements(false)
+		.name(format!("org.stardustxr.Server.{}", instance))
+		.expect("Another instance of the server is running with the same STARDUST_INSTANCE")
+}
+
 fn bevy_loop(
 	ready_notifier: Arc<Notify>,
 	_project_dirs: Option<ProjectDirs>,
 	args: CliArgs,
 	dbus_connection: Connection,
+	field_debug_gizmo_plugin: FieldDebugGizmoPlugin,
 ) -> AppExit {
 	let mut app = App::new();
 	app.insert_resource(DbusConnection(dbus_connection));
@@ -485,7 +508,7 @@ fn bevy_loop(
 	}
 
 	// feature plugins
-	app.add_plugins(FieldDebugGizmoPlugin);
+	app.add_plugins(field_debug_gizmo_plugin);
 	app.add_systems(PostStartup, move || {
 		ready_notifier.notify_waiters();
 	});
@@ -627,6 +650,10 @@ pub fn get_time(pipelined: bool, state: &OxrFrameState) -> openxr::Time {
 mod tests {
 	use super::*;
 	use crate::core::log_capture::warnings_during;
+	use std::{
+		io::{BufRead, BufReader},
+		process::{Command, Stdio},
+	};
 
 	#[test]
 	fn window_plugins_are_added_once() {
@@ -636,5 +663,31 @@ mod tests {
 				warnings_during(|| add_window_plugins(MinimalPlugins.build(), &args));
 			assert_eq!(warnings, Vec::<String>::new(), "{flags:?}");
 		}
+	}
+
+	#[test]
+	fn server_object_is_served_before_the_name_is_requested() {
+		let mut bus = Command::new("dbus-daemon")
+			.args(["--session", "--nofork", "--print-address"])
+			.stdout(Stdio::piped())
+			.spawn()
+			.expect("dbus-daemon is needed to test the D-Bus connection");
+		let mut address = String::new();
+		BufReader::new(bus.stdout.take().unwrap())
+			.read_line(&mut address)
+			.unwrap();
+		let runtime = tokio::runtime::Builder::new_current_thread()
+			.enable_all()
+			.build()
+			.unwrap();
+		let (field_debug_gizmos, _) = field_debug_gizmos();
+		let builder = zbus::conn::Builder::address(address.trim()).unwrap();
+		let (connection, warnings) = warnings_during(|| {
+			runtime.block_on(server_dbus(builder, "test", field_debug_gizmos).build())
+		});
+		bus.kill().unwrap();
+		bus.wait().unwrap();
+		connection.unwrap();
+		assert_eq!(warnings, Vec::<String>::new());
 	}
 }
