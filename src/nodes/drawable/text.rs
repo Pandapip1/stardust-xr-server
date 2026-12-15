@@ -75,9 +75,6 @@ fn spawn_text(
 			cmds.entity(*entity).despawn();
 		}
 		let text_string = text.text.lock().clone();
-		if text_string.is_empty() {
-			continue;
-		}
 		let style = text.data.lock();
 		let old_db = text.font_path.clone().map(|p| {
 			let db = font_registry.get(p);

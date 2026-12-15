@@ -304,9 +304,8 @@ fn server_dbus(
 	instance: &str,
 	field_debug_gizmos: FieldDebugGizmos,
 ) -> zbus::conn::Builder<'static> {
+	drop(field_debug_gizmos);
 	builder
-		.serve_at("/org/stardustxr/Server", field_debug_gizmos)
-		.unwrap()
 		.replace_existing_names(false)
 		.allow_name_replacements(false)
 		.name(format!("org.stardustxr.Server.{}", instance))
@@ -530,7 +529,7 @@ fn add_window_plugins(plugins: PluginGroupBuilder, args: &CliArgs) -> PluginGrou
 	let mut plugin = WinitPlugin::<WakeUp>::default();
 	plugin.run_on_any_thread = true;
 	let plugins = plugins.add(plugin).disable::<ScheduleRunnerPlugin>();
-	if args.spectator {
+	let plugins = if args.spectator {
 		plugins.add(SpectatorCameraPlugin)
 	} else if args.force_flatscreen {
 		plugins
@@ -539,6 +538,13 @@ fn add_window_plugins(plugins: PluginGroupBuilder, args: &CliArgs) -> PluginGrou
 			.add(bevy::ui::UiPlugin::default())
 			.add(FlatscreenCamPlugin)
 			.add(FlatscreenInputPlugin)
+	} else {
+		plugins
+	};
+	if args.spectator {
+		plugins.add(SpectatorCameraPlugin)
+	} else if args.force_flatscreen {
+		plugins.add(FlatscreenCamPlugin)
 	} else {
 		plugins
 	}
