@@ -109,7 +109,6 @@ bevy = { version = "0.16", default-features = false, features = [
 	"wayland",
 	"mp3",
 	"wav",
-	"qoi",
 	"png",
 	"hdr",
 	"jpeg",
