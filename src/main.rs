@@ -14,7 +14,7 @@ mod session;
 use bevy::{
 	MinimalPlugins,
 	a11y::AccessibilityPlugin,
-	app::{App, ScheduleRunnerPlugin, TerminalCtrlCHandlerPlugin},
+	app::{App, PluginGroupBuilder, ScheduleRunnerPlugin, TerminalCtrlCHandlerPlugin},
 	asset::{AssetMetaCheck, UnapprovedPathMode},
 	audio::AudioPlugin,
 	core_pipeline::{
@@ -365,28 +365,7 @@ fn bevy_loop(
 		|| std::env::var("WAYLAND_DISPLAY").is_ok_and(|s| !s.is_empty()))
 		&& !args.xr_only
 	{
-		let mut plugin = WinitPlugin::<WakeUp>::default();
-		plugin.run_on_any_thread = true;
-		plugins = plugins.add(plugin).disable::<ScheduleRunnerPlugin>();
-		plugins = if args.spectator {
-			plugins.add(SpectatorCameraPlugin)
-		} else if args.force_flatscreen {
-			plugins
-				.add(bevy::sprite::SpritePlugin)
-				.add(bevy::text::TextPlugin)
-				.add(bevy::ui::UiPlugin::default())
-				.add(FlatscreenCamPlugin)
-				.add(FlatscreenInputPlugin)
-		} else {
-			plugins
-		};
-		plugins = if args.spectator {
-			plugins.add(SpectatorCameraPlugin)
-		} else if args.force_flatscreen {
-			plugins.add(FlatscreenCamPlugin)
-		} else {
-			plugins
-		};
+		plugins = add_window_plugins(plugins, &args);
 	}
 	app.insert_resource(PipelinedRenderThreadOnCreateCallback(
 		enter_runtime_context.clone(),
@@ -524,6 +503,24 @@ fn bevy_loop(
 	app.run()
 }
 
+fn add_window_plugins(plugins: PluginGroupBuilder, args: &CliArgs) -> PluginGroupBuilder {
+	let mut plugin = WinitPlugin::<WakeUp>::default();
+	plugin.run_on_any_thread = true;
+	let plugins = plugins.add(plugin).disable::<ScheduleRunnerPlugin>();
+	if args.spectator {
+		plugins.add(SpectatorCameraPlugin)
+	} else if args.force_flatscreen {
+		plugins
+			.add(bevy::sprite::SpritePlugin)
+			.add(bevy::text::TextPlugin)
+			.add(bevy::ui::UiPlugin::default())
+			.add(FlatscreenCamPlugin)
+			.add(FlatscreenInputPlugin)
+	} else {
+		plugins
+	}
+}
+
 fn show_aabb(trigger: Trigger<OnAdd, Aabb>, mut cmds: Commands) {
 	cmds.entity(trigger.target())
 		.insert(ShowAabbGizmo::default());
@@ -623,5 +620,21 @@ pub fn get_time(pipelined: bool, state: &OxrFrameState) -> openxr::Time {
 		)
 	} else {
 		state.predicted_display_time
+	}
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+	use crate::core::log_capture::warnings_during;
+
+	#[test]
+	fn window_plugins_are_added_once() {
+		for flags in [&[][..], &["--spectator"], &["--force-flatscreen"]] {
+			let args = CliArgs::parse_from(["stardust-xr-server"].iter().chain(flags));
+			let (_, warnings) =
+				warnings_during(|| add_window_plugins(MinimalPlugins.build(), &args));
+			assert_eq!(warnings, Vec::<String>::new(), "{flags:?}");
+		}
 	}
 }
