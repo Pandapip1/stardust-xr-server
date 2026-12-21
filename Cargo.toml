@@ -145,7 +145,7 @@ drm-fourcc = "2.2.0"
 vulkano = { git = "https://github.com/Schmarni-Dev/vulkano", branch = "0_35_dmabuf_fixes", default-features = false }
 wgpu-hal = { version = "24", features = ["vulkan"] }
 ash = { version = "0.38.0", default-features = false }
-rustix = { version = "1.0.8", features = ["time", "mm"] }
+rustix = { version = "1.0.8", features = ["time", "mm", "fs"] }
 pin-project-lite = "0.2.16"
 futures-sink = "0.3.31"
 stardust-xr-protocol.workspace = true
