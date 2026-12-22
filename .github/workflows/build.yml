@@ -4,6 +4,8 @@ on:
   push:
     branches:
       - "*"
+    tags:
+      - "*"
 
 jobs:
   check:
@@ -21,6 +23,10 @@ jobs:
         with:
           toolchain: stable
           override: true
+
+      - name: Verify release metadata
+        if: startsWith(github.ref, 'refs/tags/')
+        run: python3 tests/release_manifest_version.py "${GITHUB_REF_NAME}"
 
       - name: Build server
         run: cargo build --release
