@@ -3647,9 +3647,9 @@ checksum = "09edd9e8b54e49e587e4f6295a7d29c3ea94d469cb40ab8ca70b288248a81db2"
 
 [[package]]
 name = "libc"
-version = "0.2.184"
+version = "0.2.189"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "48f5d2a454e16a5ea0f4ced81bd44e4cfc7bd3a507b61887c99fd3538b28e4af"
+checksum = "3eaf3ede3fee6db1a4c2ee091bf8a8b4dccdc6d17f656fb07896ee72867612f2"
 
 [[package]]
 name = "libloading"
@@ -5622,8 +5622,7 @@ dependencies = [
 [[package]]
 name = "stardust-xr-protocol"
 version = "0.52.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "097926accefdaa7ab195978044b38b463758e948dabe4b394705aa7df102f61c"
+source = "git+https://github.com/Pandapip1/stardust-xr-core?rev=5de8180ad8e85a7c3f0f709df46ab07b4c5474a8#5de8180ad8e85a7c3f0f709df46ab07b4c5474a8"
 dependencies = [
  "fnv",
  "glam 0.33.7",
@@ -5734,10 +5733,10 @@ dependencies = [
 [[package]]
 name = "strong-ipc"
 version = "0.1.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "df327b218ac884d02e54e500faaa1ecfd0b4678560874f70de801903c2f2f595"
+source = "git+https://github.com/Pandapip1/strong-ipc?rev=cab32b6164926c37da10863767e61f1301eb19f6#cab32b6164926c37da10863767e61f1301eb19f6"
 dependencies = [
  "dashmap",
+ "libc",
  "rustix 1.1.4",
  "smallvec",
  "tokio",
