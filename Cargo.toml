@@ -46,6 +46,7 @@ panic = "unwind"
 debug = false
 
 [patch.crates-io]
+input-event-codes = { git = "https://github.com/Pandapip1/input-event-codes", rev = "3c8bb79ce6894dc7da9a282871b65aeeb73d6a5c" }
 strong-ipc = { git = "https://github.com/Pandapip1/strong-ipc", rev = "cab32b6164926c37da10863767e61f1301eb19f6" }
 stardust-xr-protocol = { git = "https://github.com/Pandapip1/stardust-xr-core", rev = "5de8180ad8e85a7c3f0f709df46ab07b4c5474a8" }
 bevy_mod_openxr = { git = "https://github.com/Schmarni-Dev/bevy_openxr", rev = "fa4ce03c" }

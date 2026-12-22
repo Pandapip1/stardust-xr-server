@@ -3424,8 +3424,7 @@ checksum = "a257582fdcde896fd96463bf2d40eefea0580021c0712a0e2b028b60b47a837a"
 [[package]]
 name = "input-event-codes"
 version = "6.2.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "d437b85b6856c30525a380e2de28d630cd2f03b4eec8e8a043d71d7e223792dd"
+source = "git+https://github.com/Pandapip1/input-event-codes?rev=3c8bb79ce6894dc7da9a282871b65aeeb73d6a5c#3c8bb79ce6894dc7da9a282871b65aeeb73d6a5c"
 
 [[package]]
 name = "instant"
