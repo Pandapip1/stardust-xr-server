@@ -164,13 +164,28 @@ fn update_capture_indicator(
 	pointer: Option<Res<MousePointer>>,
 	mut text: Single<&mut Text, With<CaptureIndicator>>,
 ) {
-	let label = pointer
-		.and_then(|p| p.captured_by())
-		.map(|(name, pid)| format!("captured by {name}, {pid}"))
-		.unwrap_or_default();
+	let label = pointer.and_then(|p| p.capture_label()).unwrap_or_default();
 	if text.0 != label {
 		text.0 = label;
 	}
+}
+
+fn capture_owner_label(sender_pid: Option<i32>) -> String {
+	let Some(pid) = sender_pid else {
+		return "captured".to_owned();
+	};
+	match std::fs::read_to_string(format!("/proc/{pid}/comm")) {
+		Ok(name) => format!("captured by {}, {pid}", name.trim()),
+		Err(err) => {
+			warn!("failed to read pointer capture process name for PID {pid}: {err}");
+			format!("captured by unknown, {pid}")
+		}
+	}
+}
+
+#[test]
+fn capture_without_sender_credentials_stays_visible() {
+	assert_eq!(capture_owner_label(None), "captured");
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -293,9 +308,7 @@ struct MouseMethod {
 	spatial_arc: Arc<Spatial>,
 	event: RwLock<MouseEvent>,
 	sender: Arc<InputSender<RayMarchResult>>,
-	/// Program name + PID of each client that requested a capture, keyed by its
-	/// handler; looked up when that handler's capture becomes active.
-	capture_pids: Mutex<HashMap<InputHandler, (String, i32)>>,
+	capture_labels: Mutex<HashMap<InputHandler, String>>,
 	_beam_query: gluon_ipc::Node<BeamQueryCache>,
 	_query_guard: Arc<OnceLock<BeamQueryHandle>>,
 }
@@ -391,14 +404,8 @@ impl InputMethodHandler for MouseMethod {
 		handler: InputHandler,
 	) -> Option<InputMethodCapture> {
 		let capture = self.sender.grant_capture(handler.clone()).await?;
-		let pid = ctx.sender_pid().unwrap_or(-1);
-		let name = std::fs::read_to_string(format!("/proc/{pid}/comm"))
-			.map(|s| s.trim().to_string())
-			.unwrap_or_else(|_| "unknown".to_string());
-		self.capture_pids
-			.lock()
-			.unwrap()
-			.insert(handler, (name, pid));
+		let label = capture_owner_label(ctx.sender_pid());
+		self.capture_labels.lock().unwrap().insert(handler, label);
 		Some(capture)
 	}
 
@@ -523,7 +530,7 @@ impl MousePointer {
 			spatial_arc,
 			event: RwLock::new(MouseEvent::default()),
 			sender,
-			capture_pids: Mutex::new(HashMap::new()),
+			capture_labels: Mutex::new(HashMap::new()),
 			_beam_query: beam_query,
 			_query_guard: query_guard,
 		})?;
@@ -603,28 +610,27 @@ impl MousePointer {
 			|| keyboard_buttons.pressed(KeyCode::ControlRight);
 		self.send_key_events(key_events, ctrl_pressed);
 
-		// Drop pid entries for handlers whose capture request is gone (released or
+		// Drop labels for handlers whose capture request is gone (released or
 		// client died); send() above already swept capture_requests.
 		{
 			let requests = self.method.sender.capture_requests.read().unwrap();
 			self.method
-				.capture_pids
+				.capture_labels
 				.lock()
 				.unwrap()
 				.retain(|handler, _| requests.contains(handler));
 		}
 	}
 
-	/// Program name and PID of the client whose handler currently captures the
-	/// pointer, if any.
-	pub fn captured_by(&self) -> Option<(String, i32)> {
+	fn capture_label(&self) -> Option<String> {
 		let capture = self.method.sender.active_capture.blocking_read().clone()?;
-		self.method
-			.capture_pids
-			.lock()
-			.unwrap()
-			.get(&capture)
-			.cloned()
+		let labels = self.method.capture_labels.lock().unwrap();
+		Some(
+			labels
+				.get(&capture)
+				.cloned()
+				.unwrap_or_else(|| capture_owner_label(None)),
+		)
 	}
 
 	/// Move the keyboard focus point to the pointer's current beam hit — keyboard
