@@ -1,3 +1,5 @@
+mod device_diagnostic;
+
 use std::sync::{Arc, OnceLock};
 
 use bevy::{
@@ -134,6 +136,12 @@ pub fn setup_vulkano_context(
 		)
 	};
 
+	if let Err(error) = device_diagnostic::write_selected_device(
+		std::io::stderr().lock(),
+		vulkano_dev.physical_device().properties(),
+	) {
+		tracing::error!(%error, "Failed to log selected Vulkan device");
+	}
 	let alloc = Arc::new(StandardMemoryAllocator::new_default(vulkano_dev.clone()));
 
 	let command_buffer_alloc = Arc::new(StandardCommandBufferAllocator::new(
