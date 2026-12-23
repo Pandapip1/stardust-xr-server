@@ -3,6 +3,8 @@
 #import <IOSurface/IOSurface.h>
 #import <IOSurface/IOSurfaceObjC.h>
 #import <Metal/Metal.h>
+#define VK_USE_PLATFORM_METAL_EXT
+#import <vulkan/vulkan.h>
 #import <sys/socket.h>
 #import <sys/un.h>
 #import <sys/ucred.h>
@@ -83,8 +85,7 @@ static void complete(id<MTLCommandBuffer> command) {
              command.error.description.UTF8String);
 }
 
-static void verify(id<MTLBuffer> output, uint64_t point) {
-    const uint8_t *pixels = output.contents;
+static void verify(const uint8_t *pixels, uint64_t point) {
     for (NSUInteger i = 0; i < bytes; i++) {
         uint8_t expected = point * height + i / row;
         if (pixels[i] != expected)
@@ -93,8 +94,350 @@ static void verify(id<MTLBuffer> output, uint64_t point) {
     fprintf(stderr, "pid %d verified %d GPU bytes at point %llu\n", getpid(), bytes, point);
 }
 
+@protocol Consumer <NSObject>
+- (instancetype)initWithDevice:(id<MTLDevice>)device surface:(IOSurface *)surface event:(id<MTLSharedEvent>)event;
+- (void)submit:(Submission)submission;
+- (uint64_t)readback:(uint64_t)point;
+@end
+
+@interface MetalConsumer : NSObject <Consumer> {
+    id<MTLCommandQueue> queue;
+    id<MTLSharedEvent> timeline;
+    id<MTLTexture> target;
+    id<MTLCommandBuffer> command;
+    id<MTLBuffer> output;
+}
+@end
+
+@implementation MetalConsumer
+- (instancetype)initWithDevice:(id<MTLDevice>)device surface:(IOSurface *)surface event:(id<MTLSharedEvent>)event {
+    self = [super init];
+    if (!self) return nil;
+    queue = [device newCommandQueue];
+    if (!queue) errx(EXIT_FAILURE, "unable to create queue");
+    timeline = event;
+    target = texture(device, surface);
+    return self;
+}
+- (void)submit:(Submission)submission {
+    command = [queue commandBuffer];
+    [command encodeWaitForEvent:timeline value:submission.acquire];
+    output = snapshot(command, target);
+    paint(command, target, submission.release);
+    [command encodeSignalEvent:timeline value:submission.release];
+    [command commit];
+}
+- (uint64_t)readback:(uint64_t)point {
+    complete(command);
+    verify(output.contents, point);
+    return timeline.signaledValue;
+}
+@end
+
+#define VK_CHECK(call) do { \
+    VkResult result = (call); \
+    if (result != VK_SUCCESS) errx(EXIT_FAILURE, "%s: VkResult %d", #call, result); \
+} while (0)
+
+static VKAPI_ATTR VkBool32 VKAPI_CALL validation(
+    VkDebugUtilsMessageSeverityFlagBitsEXT severity, VkDebugUtilsMessageTypeFlagsEXT type,
+    const VkDebugUtilsMessengerCallbackDataEXT *data, void *context) {
+    (void)context;
+    fprintf(stderr, "Vulkan validation (%u, %u) %s: %s\n", severity, type, data->pMessageIdName, data->pMessage);
+    fflush(stderr);
+    _Exit(EXIT_FAILURE);
+}
+
+static VkDeviceMemory allocate(VkPhysicalDevice gpu, VkDevice device, VkMemoryRequirements requirements,
+                               VkMemoryPropertyFlags flags) {
+    VkPhysicalDeviceMemoryProperties memory;
+    vkGetPhysicalDeviceMemoryProperties(gpu, &memory);
+    for (uint32_t i = 0; i < memory.memoryTypeCount; i++) {
+        if (!(requirements.memoryTypeBits & (1u << i))) continue;
+        if ((memory.memoryTypes[i].propertyFlags & flags) != flags) continue;
+        VkMemoryAllocateInfo info = {
+            .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
+            .allocationSize = requirements.size, .memoryTypeIndex = i,
+        };
+        VkDeviceMemory allocation;
+        VK_CHECK(vkAllocateMemory(device, &info, NULL, &allocation));
+        return allocation;
+    }
+    errx(EXIT_FAILURE, "no Vulkan memory type with flags %#x in mask %#x", flags, requirements.memoryTypeBits);
+}
+
+static VkDevice matchDevice(VkPhysicalDevice gpu, uint64_t registry, uint32_t *family) {
+    VkPhysicalDeviceProperties properties;
+    vkGetPhysicalDeviceProperties(gpu, &properties);
+    if (properties.apiVersion < VK_API_VERSION_1_2) return VK_NULL_HANDLE;
+    uint32_t count;
+    VK_CHECK(vkEnumerateDeviceExtensionProperties(gpu, NULL, &count, NULL));
+    if (!count) return VK_NULL_HANDLE;
+    VkExtensionProperties extensions[count];
+    VK_CHECK(vkEnumerateDeviceExtensionProperties(gpu, NULL, &count, extensions));
+    BOOL metal = NO, portability = NO;
+    for (uint32_t i = 0; i < count; i++) {
+        metal |= !strcmp(extensions[i].extensionName, VK_EXT_METAL_OBJECTS_EXTENSION_NAME);
+        portability |= !strcmp(extensions[i].extensionName, "VK_KHR_portability_subset");
+    }
+    if (!metal) return VK_NULL_HANDLE;
+    VkPhysicalDeviceTimelineSemaphoreFeatures timeline = {
+        .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_TIMELINE_SEMAPHORE_FEATURES,
+    };
+    VkPhysicalDeviceFeatures2 features = {
+        .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2, .pNext = &timeline,
+    };
+    vkGetPhysicalDeviceFeatures2(gpu, &features);
+    if (!timeline.timelineSemaphore) return VK_NULL_HANDLE;
+    vkGetPhysicalDeviceQueueFamilyProperties(gpu, &count, NULL);
+    VkQueueFamilyProperties families[count];
+    vkGetPhysicalDeviceQueueFamilyProperties(gpu, &count, families);
+    for (*family = 0; *family < count; ++*family)
+        if (families[*family].queueFlags & VK_QUEUE_GRAPHICS_BIT) break;
+    if (*family == count) return VK_NULL_HANDLE;
+
+    const float priority = 1;
+    VkDeviceQueueCreateInfo queueInfo = {
+        .sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO, .queueFamilyIndex = *family,
+        .queueCount = 1, .pQueuePriorities = &priority,
+    };
+    const char *names[] = {VK_EXT_METAL_OBJECTS_EXTENSION_NAME, "VK_KHR_portability_subset"};
+    VkDeviceCreateInfo create = {
+        .sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO, .pNext = &timeline,
+        .queueCreateInfoCount = 1, .pQueueCreateInfos = &queueInfo,
+        .enabledExtensionCount = portability ? 2 : 1, .ppEnabledExtensionNames = names,
+    };
+    VkDevice device;
+    VK_CHECK(vkCreateDevice(gpu, &create, NULL, &device));
+    PFN_vkExportMetalObjectsEXT exportObjects =
+        (PFN_vkExportMetalObjectsEXT)vkGetDeviceProcAddr(device, "vkExportMetalObjectsEXT");
+    if (!exportObjects) errx(EXIT_FAILURE, "vkExportMetalObjectsEXT unavailable");
+    VkExportMetalDeviceInfoEXT native = {.sType = VK_STRUCTURE_TYPE_EXPORT_METAL_DEVICE_INFO_EXT};
+    VkExportMetalObjectsInfoEXT objects = {
+        .sType = VK_STRUCTURE_TYPE_EXPORT_METAL_OBJECTS_INFO_EXT, .pNext = &native,
+    };
+    exportObjects(device, &objects);
+    if (native.mtlDevice.registryID == registry) {
+        fprintf(stderr, "Vulkan %s registry %llu\n", properties.deviceName, registry);
+        return device;
+    }
+    vkDestroyDevice(device, NULL);
+    return VK_NULL_HANDLE;
+}
+
+@interface VulkanConsumer : NSObject <Consumer> {
+    VkInstance instance;
+    VkDebugUtilsMessengerEXT messenger;
+    VkDevice device;
+    VkQueue queue;
+    VkSemaphore timeline;
+    VkImage image;
+    VkBuffer staging;
+    VkDeviceMemory imageMemory, stagingMemory;
+    void *pixels;
+    VkCommandPool pool;
+    VkCommandBuffer command;
+}
+@end
+
+@implementation VulkanConsumer
+- (instancetype)initWithDevice:(id<MTLDevice>)native surface:(IOSurface *)surface event:(id<MTLSharedEvent>)event {
+    self = [super init];
+    if (!self) return nil;
+    VkDebugUtilsMessengerCreateInfoEXT debug = {
+        .sType = VK_STRUCTURE_TYPE_DEBUG_UTILS_MESSENGER_CREATE_INFO_EXT,
+        .messageSeverity = VK_DEBUG_UTILS_MESSAGE_SEVERITY_WARNING_BIT_EXT |
+                           VK_DEBUG_UTILS_MESSAGE_SEVERITY_ERROR_BIT_EXT,
+        .messageType = VK_DEBUG_UTILS_MESSAGE_TYPE_GENERAL_BIT_EXT |
+                       VK_DEBUG_UTILS_MESSAGE_TYPE_VALIDATION_BIT_EXT |
+                       VK_DEBUG_UTILS_MESSAGE_TYPE_PERFORMANCE_BIT_EXT,
+        .pfnUserCallback = validation,
+    };
+    VkValidationFeatureEnableEXT sync = VK_VALIDATION_FEATURE_ENABLE_SYNCHRONIZATION_VALIDATION_EXT;
+    VkValidationFeaturesEXT validationFeatures = {
+        .sType = VK_STRUCTURE_TYPE_VALIDATION_FEATURES_EXT, .pNext = &debug,
+        .enabledValidationFeatureCount = 1, .pEnabledValidationFeatures = &sync,
+    };
+    VkExportMetalObjectCreateInfoEXT exportDevice = {
+        .sType = VK_STRUCTURE_TYPE_EXPORT_METAL_OBJECT_CREATE_INFO_EXT, .pNext = &validationFeatures,
+        .exportObjectType = VK_EXPORT_METAL_OBJECT_TYPE_METAL_DEVICE_BIT_EXT,
+    };
+    const char *layer = "VK_LAYER_KHRONOS_validation";
+    const char *extensions[] = {
+        VK_KHR_PORTABILITY_ENUMERATION_EXTENSION_NAME, VK_EXT_DEBUG_UTILS_EXTENSION_NAME,
+        VK_EXT_VALIDATION_FEATURES_EXTENSION_NAME,
+    };
+    VkApplicationInfo app = {
+        .sType = VK_STRUCTURE_TYPE_APPLICATION_INFO, .apiVersion = VK_API_VERSION_1_2,
+    };
+    VkInstanceCreateInfo create = {
+        .sType = VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO, .pNext = &exportDevice,
+        .flags = VK_INSTANCE_CREATE_ENUMERATE_PORTABILITY_BIT_KHR, .pApplicationInfo = &app,
+        .enabledLayerCount = 1, .ppEnabledLayerNames = &layer,
+        .enabledExtensionCount = sizeof(extensions) / sizeof(*extensions), .ppEnabledExtensionNames = extensions,
+    };
+    VK_CHECK(vkCreateInstance(&create, NULL, &instance));
+    PFN_vkCreateDebugUtilsMessengerEXT createMessenger =
+        (PFN_vkCreateDebugUtilsMessengerEXT)vkGetInstanceProcAddr(instance, "vkCreateDebugUtilsMessengerEXT");
+    if (!createMessenger) errx(EXIT_FAILURE, "vkCreateDebugUtilsMessengerEXT unavailable");
+    VK_CHECK(createMessenger(instance, &debug, NULL, &messenger));
+    uint32_t count, family;
+    VK_CHECK(vkEnumeratePhysicalDevices(instance, &count, NULL));
+    if (!count) errx(EXIT_FAILURE, "no Vulkan physical devices");
+    VkPhysicalDevice devices[count];
+    VK_CHECK(vkEnumeratePhysicalDevices(instance, &count, devices));
+    VkPhysicalDevice gpu = VK_NULL_HANDLE;
+    for (uint32_t i = 0; i < count; i++) {
+        device = matchDevice(devices[i], native.registryID, &family);
+        if (device) {
+            gpu = devices[i];
+            break;
+        }
+    }
+    if (!gpu) errx(EXIT_FAILURE, "no Metal-backed timeline-capable Vulkan device for %llu", native.registryID);
+    vkGetDeviceQueue(device, family, 0, &queue);
+
+    VkImportMetalSharedEventInfoEXT shared = {
+        .sType = VK_STRUCTURE_TYPE_IMPORT_METAL_SHARED_EVENT_INFO_EXT, .mtlSharedEvent = event,
+    };
+    VkSemaphoreTypeCreateInfo type = {
+        .sType = VK_STRUCTURE_TYPE_SEMAPHORE_TYPE_CREATE_INFO, .pNext = &shared,
+        .semaphoreType = VK_SEMAPHORE_TYPE_TIMELINE, .initialValue = event.signaledValue,
+    };
+    VkSemaphoreCreateInfo semaphore = {.sType = VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO, .pNext = &type};
+    VK_CHECK(vkCreateSemaphore(device, &semaphore, NULL, &timeline));
+    VkImportMetalIOSurfaceInfoEXT imported = {
+        .sType = VK_STRUCTURE_TYPE_IMPORT_METAL_IO_SURFACE_INFO_EXT,
+        .ioSurface = (__bridge IOSurfaceRef)surface,
+    };
+    VkImageCreateInfo target = {
+        .sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO, .pNext = &imported,
+        .imageType = VK_IMAGE_TYPE_2D, .format = VK_FORMAT_B8G8R8A8_UNORM, .extent = {width, height, 1},
+        .mipLevels = 1, .arrayLayers = 1, .samples = VK_SAMPLE_COUNT_1_BIT,
+        .tiling = VK_IMAGE_TILING_OPTIMAL, .usage = VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT,
+        .initialLayout = VK_IMAGE_LAYOUT_UNDEFINED,
+    };
+    VK_CHECK(vkCreateImage(device, &target, NULL, &image));
+    VkMemoryRequirements requirements;
+    vkGetImageMemoryRequirements(device, image, &requirements);
+    imageMemory = allocate(gpu, device, requirements, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
+    VK_CHECK(vkBindImageMemory(device, image, imageMemory, 0));
+    VkBufferCreateInfo buffer = {
+        .sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, .size = bytes + bytes,
+        .usage = VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT,
+    };
+    VK_CHECK(vkCreateBuffer(device, &buffer, NULL, &staging));
+    vkGetBufferMemoryRequirements(device, staging, &requirements);
+    stagingMemory = allocate(gpu, device, requirements,
+        VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
+    VK_CHECK(vkBindBufferMemory(device, staging, stagingMemory, 0));
+    VK_CHECK(vkMapMemory(device, stagingMemory, 0, bytes, 0, &pixels));
+    VkCommandPoolCreateInfo poolInfo = {
+        .sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO, .queueFamilyIndex = family,
+        .flags = VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT,
+    };
+    VK_CHECK(vkCreateCommandPool(device, &poolInfo, NULL, &pool));
+    VkCommandBufferAllocateInfo allocation = {
+        .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO, .commandPool = pool,
+        .level = VK_COMMAND_BUFFER_LEVEL_PRIMARY, .commandBufferCount = 1,
+    };
+    VK_CHECK(vkAllocateCommandBuffers(device, &allocation, &command));
+    VkCommandBufferBeginInfo begin = {.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
+    VK_CHECK(vkBeginCommandBuffer(command, &begin));
+    [self transition:VK_IMAGE_LAYOUT_UNDEFINED to:VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL
+              source:0 destination:VK_ACCESS_TRANSFER_READ_BIT];
+    VK_CHECK(vkEndCommandBuffer(command));
+    VkSubmitInfo initialize = {
+        .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO, .commandBufferCount = 1, .pCommandBuffers = &command,
+    };
+    VK_CHECK(vkQueueSubmit(queue, 1, &initialize, VK_NULL_HANDLE));
+    VK_CHECK(vkQueueWaitIdle(queue));
+    return self;
+}
+
+- (void)transition:(VkImageLayout)from to:(VkImageLayout)to
+            source:(VkAccessFlags)source destination:(VkAccessFlags)destination {
+    VkImageMemoryBarrier barrier = {
+        .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER, .image = image,
+        .srcAccessMask = source, .dstAccessMask = destination, .oldLayout = from, .newLayout = to,
+        .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED, .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+        .subresourceRange = {.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT, .levelCount = 1, .layerCount = 1},
+    };
+    vkCmdPipelineBarrier(command, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
+                         0, 0, NULL, 0, NULL, 1, &barrier);
+}
+
+- (void)submit:(Submission)submission {
+    VkCommandBufferBeginInfo begin = {.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
+    VK_CHECK(vkBeginCommandBuffer(command, &begin));
+    VkBufferImageCopy region = {
+        .imageSubresource = {.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT, .layerCount = 1},
+        .imageExtent = {width, height, 1},
+    };
+    vkCmdCopyImageToBuffer(command, image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, staging, 1, &region);
+    for (unsigned y = 0; y < height; y++) {
+        uint8_t value = submission.release * height + y;
+        uint32_t pattern;
+        memset(&pattern, value, sizeof(pattern));
+        vkCmdFillBuffer(command, staging, bytes + y * row, row, pattern);
+    }
+    VkMemoryBarrier ready = {
+        .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER, .srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT,
+        .dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_HOST_READ_BIT,
+    };
+    vkCmdPipelineBarrier(command, VK_PIPELINE_STAGE_TRANSFER_BIT,
+                         VK_PIPELINE_STAGE_TRANSFER_BIT | VK_PIPELINE_STAGE_HOST_BIT, 0,
+                         1, &ready, 0, NULL, 0, NULL);
+    [self transition:VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL to:VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL
+              source:VK_ACCESS_TRANSFER_READ_BIT destination:VK_ACCESS_TRANSFER_WRITE_BIT];
+    region.bufferOffset = bytes;
+    vkCmdCopyBufferToImage(command, staging, image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &region);
+    [self transition:VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL to:VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL
+              source:VK_ACCESS_TRANSFER_WRITE_BIT destination:VK_ACCESS_TRANSFER_READ_BIT];
+    VK_CHECK(vkEndCommandBuffer(command));
+    VkTimelineSemaphoreSubmitInfo points = {
+        .sType = VK_STRUCTURE_TYPE_TIMELINE_SEMAPHORE_SUBMIT_INFO,
+        .waitSemaphoreValueCount = 1, .pWaitSemaphoreValues = &submission.acquire,
+        .signalSemaphoreValueCount = 1, .pSignalSemaphoreValues = &submission.release,
+    };
+    VkPipelineStageFlags wait = VK_PIPELINE_STAGE_TRANSFER_BIT;
+    VkSubmitInfo submit = {
+        .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO, .pNext = &points,
+        .waitSemaphoreCount = 1, .pWaitSemaphores = &timeline, .pWaitDstStageMask = &wait,
+        .commandBufferCount = 1, .pCommandBuffers = &command,
+        .signalSemaphoreCount = 1, .pSignalSemaphores = &timeline,
+    };
+    VK_CHECK(vkQueueSubmit(queue, 1, &submit, VK_NULL_HANDLE));
+}
+
+- (uint64_t)readback:(uint64_t)point {
+    VK_CHECK(vkQueueWaitIdle(queue));
+    verify(pixels, point);
+    uint64_t observed;
+    VK_CHECK(vkGetSemaphoreCounterValue(device, timeline, &observed));
+    return observed;
+}
+
+- (void)dealloc {
+    vkDestroyCommandPool(device, pool, NULL);
+    vkUnmapMemory(device, stagingMemory);
+    vkDestroyBuffer(device, staging, NULL);
+    vkFreeMemory(device, stagingMemory, NULL);
+    vkDestroyImage(device, image, NULL);
+    vkFreeMemory(device, imageMemory, NULL);
+    vkDestroySemaphore(device, timeline, NULL);
+    vkDestroyDevice(device, NULL);
+    PFN_vkDestroyDebugUtilsMessengerEXT destroyMessenger =
+        (PFN_vkDestroyDebugUtilsMessengerEXT)vkGetInstanceProcAddr(instance, "vkDestroyDebugUtilsMessengerEXT");
+    if (!destroyMessenger) errx(EXIT_FAILURE, "vkDestroyDebugUtilsMessengerEXT unavailable");
+    destroyMessenger(instance, messenger, NULL);
+    vkDestroyInstance(instance, NULL);
+}
+@end
+
 @interface Receiver : NSObject <NSXPCListenerDelegate, Import>
 @property(nonatomic, copy) NSString *path;
+@property(nonatomic) Class consumerClass;
 @end
 
 @implementation Receiver
@@ -108,24 +451,18 @@ static void verify(id<MTLBuffer> output, uint64_t point) {
                 reply:(void (^)(uint64_t))reply {
     id<MTLDevice> device = MTLCreateSystemDefaultDevice();
     id<MTLSharedEvent> event = [device newSharedEventWithHandle:handle];
-    id<MTLCommandQueue> queue = [device newCommandQueue];
-    if (!event || !queue) errx(EXIT_FAILURE, "unable to import event or create queue");
-    id<MTLTexture> target = texture(device, surface);
+    if (!event) errx(EXIT_FAILURE, "unable to import event");
+    id<Consumer> consumer = [[self.consumerClass alloc] initWithDevice:device surface:surface event:event];
+    if (!consumer) errx(EXIT_FAILURE, "unable to create consumer");
     int fd = endpoint(self.path.fileSystemRepresentation, NO);
     reply(device.registryID);
     for (unsigned frame = 0; frame < frames; frame++) {
         Submission submit;
         exchange(fd, &submit, sizeof(submit), NO);
-        id<MTLCommandBuffer> command = [queue commandBuffer];
-        [command encodeWaitForEvent:event value:submit.acquire];
-        id<MTLBuffer> output = snapshot(command, target);
-        paint(command, target, submit.release);
-        [command encodeSignalEvent:event value:submit.release];
-        [command commit];
+        [consumer submit:submit];
         exchange(fd, &submit.acquire, sizeof(submit.acquire), YES);
-        complete(command);
-        verify(output, submit.acquire);
-        uint64_t observed = event.signaledValue;
+        uint64_t observed = [consumer readback:submit.acquire];
+        if (frame + 1 == frames) consumer = nil;
         exchange(fd, &observed, sizeof(observed), YES);
     }
     close(fd);
@@ -180,7 +517,7 @@ static void produce(NSString *label, const char *path) {
         [readCommand commit];
         complete(writeCommand);
         complete(readCommand);
-        verify(output, submit.release);
+        verify(output.contents, submit.release);
         uint64_t observed;
         exchange(fd, &observed, sizeof(observed), NO);
         if (observed != submit.release || event.signaledValue != submit.release)
@@ -201,6 +538,9 @@ int main(int argc, char **argv) {
             return EXIT_SUCCESS;
         }
         Receiver *receiver = [Receiver new];
+        if (!strcmp(argv[1], "metal")) receiver.consumerClass = MetalConsumer.class;
+        else if (!strcmp(argv[1], "vulkan")) receiver.consumerClass = VulkanConsumer.class;
+        else errx(EXIT_FAILURE, "unknown consumer %s", argv[1]);
         receiver.path = @(argv[3]);
         NSXPCListener *listener = [[NSXPCListener alloc] initWithMachServiceName:label];
         listener.delegate = receiver;
