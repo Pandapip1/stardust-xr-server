@@ -52,6 +52,7 @@ debug = false
 
 [patch.crates-io]
 stardust-xr-protocol = { git = "https://github.com/Pandapip1/stardust-xr-core", rev = "1f53bcffd4aa14f14fe6aaeeb36bcfaf6f4d5a67" }
+xkbcommon-rs = { git = "https://github.com/Pandapip1/xkbcommon-rs", rev = "f6dde4162e31a8013fe67ee424ff8f92892daefb" }
 bevy_mod_openxr = { git = "https://github.com/Schmarni-Dev/bevy_openxr", rev = "87cda70" }
 bevy_mod_xr = { git = "https://github.com/Schmarni-Dev/bevy_openxr", rev = "87cda70" }
 bevy_gltf = { git = "https://github.com/Schmarni-Dev/bevy", branch = "gltf_backport" }
