@@ -5568,8 +5568,7 @@ dependencies = [
 [[package]]
 name = "stardust-xr-protocol"
 version = "0.53.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "516f402e394bb203ef93ed7c5feaa60669ce47d1bc28743449ceb2206423949a"
+source = "git+https://github.com/Pandapip1/stardust-xr-core?rev=1f53bcffd4aa14f14fe6aaeeb36bcfaf6f4d5a67#1f53bcffd4aa14f14fe6aaeeb36bcfaf6f4d5a67"
 dependencies = [
  "glam 0.33.12",
  "gluon-ipc 0.3.0",

@@ -51,6 +51,7 @@ panic = "unwind"
 debug = false
 
 [patch.crates-io]
+stardust-xr-protocol = { git = "https://github.com/Pandapip1/stardust-xr-core", rev = "1f53bcffd4aa14f14fe6aaeeb36bcfaf6f4d5a67" }
 bevy_mod_openxr = { git = "https://github.com/Schmarni-Dev/bevy_openxr", rev = "87cda70" }
 bevy_mod_xr = { git = "https://github.com/Schmarni-Dev/bevy_openxr", rev = "87cda70" }
 bevy_gltf = { git = "https://github.com/Schmarni-Dev/bevy", branch = "gltf_backport" }
@@ -151,7 +152,7 @@ drm-fourcc = "2.2.0"
 vulkano = { git = "https://github.com/Schmarni-Dev/vulkano", branch = "0_35_dmabuf_fixes", default-features = false }
 wgpu-hal = { version = "24", features = ["vulkan"] }
 ash = { version = "0.38.0", default-features = false }
-rustix = { version = "1.0.8", features = ["time", "mm"] }
+rustix = { version = "1.0.8", features = ["fs", "time", "mm"] }
 pin-project-lite = "0.2.16"
 futures-sink = "0.3.31"
 stardust-xr-protocol.workspace = true

@@ -1,22 +1,13 @@
-use core::slice;
 use std::{
 	ffi::CStr,
-	fs::File,
 	hash::{BuildHasher, RandomState},
-	io::Write,
 	ops::Deref,
-	os::fd::{AsFd, BorrowedFd},
 	path::Path,
-	ptr,
 	sync::{Arc, OnceLock, Weak},
 };
 
 use dashmap::DashMap;
 use gluon_ipc::{Handler, Node, RefExt, RefFsBinding};
-use rustix::{
-	fs::{MemfdFlags, memfd_create},
-	mm::{self, MapFlags, ProtFlags, mmap},
-};
 use stardust_xr_protocol::keymap::{
 	Keymap as KeymapProxy, KeymapExchangeError, KeymapHandler, KeymapStore as KeymapStoreProxy,
 	KeymapStoreHandler, XkbcommonKeymapFd,
@@ -27,13 +18,14 @@ use xkbcommon_rs::{
 
 use crate::{impl_proxy, nodes::ProxyExt};
 
-/// The store's half of a registered keymap: the memfd it hands out, and the strong proxy
+mod snapshot;
+
+/// The store's half of a registered keymap: the file it hands out, and the strong proxy
 /// that keeps the keymap's node alive so every client exchanging these bytes gets the
 /// same one back.
 #[derive(Debug)]
 struct KeymapEntry {
-	file: File,
-	size: u32,
+	file: XkbcommonKeymapFd,
 	id: u64,
 }
 impl Drop for KeymapEntry {
@@ -102,21 +94,11 @@ impl KeymapStore {
 		let data = if let Some(entry) = self.map.get(&hash).and_then(|v| v.upgrade()) {
 			entry
 		} else {
-			let memfd = memfd_create("keymap", MemfdFlags::CLOEXEC).map_err(|err| {
-				tracing::error!("failed to create memfd: {err}");
+			let file = XkbcommonKeymapFd::new("keymap", bytes_with_nul).map_err(|err| {
+				tracing::error!("failed to create keymap file: {err}");
 				KeymapExchangeError::InvalidKeymap
 			})?;
-			let mut file = File::from(memfd);
-			file.write_all(bytes_with_nul).map_err(|err| {
-				tracing::error!("failed to write to custom memfd: {err}");
-				KeymapExchangeError::InvalidKeymap
-			})?;
-
-			let data = Arc::new(KeymapEntry {
-				file,
-				size: bytes_with_nul.len() as u32,
-				id: hash,
-			});
+			let data = Arc::new(KeymapEntry { file, id: hash });
 			self.map.insert(hash, Arc::downgrade(&data));
 			data
 		};
@@ -135,11 +117,11 @@ impl KeymapStoreHandler for KeymapStore {
 		_ctx: gluon_ipc::Context,
 		keymap: XkbcommonKeymapFd,
 	) -> Result<KeymapProxy, KeymapExchangeError> {
-		let mmap = MMapGuard::new(keymap.fd.as_fd(), keymap.size as usize).map_err(|err| {
-			tracing::error!("failed to map fd {err}");
+		let bytes = snapshot::read(keymap).map_err(|err| {
+			tracing::error!("failed to read keymap file: {err}");
 			KeymapExchangeError::InvalidKeymap
 		})?;
-		let cstr = CStr::from_bytes_with_nul(mmap.slice()).map_err(|err| {
+		let cstr = CStr::from_bytes_with_nul(&bytes).map_err(|err| {
 			tracing::error!("failed to create keymap cstr: {err}");
 			KeymapExchangeError::InvalidKeymap
 		})?;
@@ -160,7 +142,7 @@ impl KeymapStoreHandler for KeymapStore {
 			tracing::error!("invalid keymap: {err}");
 			KeymapExchangeError::InvalidKeymap
 		})?;
-		self.register(mmap.slice())
+		self.register(&bytes)
 	}
 
 	async fn get(
@@ -170,8 +152,14 @@ impl KeymapStoreHandler for KeymapStore {
 	) -> Option<XkbcommonKeymapFd> {
 		let token = keymap.owned()?;
 		Some(XkbcommonKeymapFd {
-			fd: token.data.file.try_clone().ok()?.into(),
-			size: token.data.size,
+			fd: token
+				.data
+				.file
+				.fd
+				.try_clone()
+				.inspect_err(|err| tracing::error!("failed to duplicate keymap file: {err}"))
+				.ok()?,
+			size: token.data.file.size,
 		})
 	}
 
@@ -189,32 +177,3 @@ pub struct KeymapToken {
 }
 impl KeymapHandler for KeymapToken {}
 impl_proxy!(KeymapProxy, KeymapToken);
-
-struct MMapGuard(&'static mut [u8]);
-impl MMapGuard {
-	fn new(fd: BorrowedFd, size: usize) -> rustix::io::Result<Self> {
-		let slice = unsafe {
-			let ptr = mmap(
-				ptr::null_mut(),
-				size,
-				ProtFlags::READ,
-				MapFlags::PRIVATE,
-				fd,
-				0,
-			)?;
-			slice::from_raw_parts_mut(ptr.cast::<u8>(), size)
-		};
-		Ok(Self(slice))
-	}
-	fn slice(&self) -> &[u8] {
-		self.0
-	}
-}
-impl Drop for MMapGuard {
-	fn drop(&mut self) {
-		unsafe {
-			_ = mm::munmap(self.0.as_mut_ptr().cast(), self.0.len())
-				.inspect_err(|err| tracing::error!("failed to unmap keymap fd: {err}"));
-		}
-	}
-}
