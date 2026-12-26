@@ -6,6 +6,7 @@ mod bevy_int;
 mod core;
 #[rustfmt::skip]
 mod debug_protocol;
+mod event_loop;
 mod keymap_store;
 mod nodes;
 mod objects;
@@ -69,7 +70,7 @@ use std::{
 	sync::{Arc, OnceLock},
 	time::Duration,
 };
-use tokio::{sync::Notify, task::JoinError};
+use tokio::{sync::oneshot, task::JoinError};
 use tracing::{Subscriber, error, info, metadata::LevelFilter};
 use tracing_subscriber::{EnvFilter, filter::Directive, fmt, prelude::*, registry::LookupSpan};
 
@@ -182,7 +183,6 @@ impl<S: Subscriber + for<'a> LookupSpan<'a>> tracing_subscriber::layer::Filter<S
 	}
 }
 
-// #[tokio::main(flavor = "current_thread")]
 #[tokio::main]
 async fn main() -> Result<AppExit, JoinError> {
 	strong_ipc::maximize_fd_limit().unwrap();
@@ -240,24 +240,23 @@ async fn main() -> Result<AppExit, JoinError> {
 		);
 	}
 
-	let ready_notifier = Arc::new(Notify::new());
-	let io_loop = tokio::task::spawn_blocking({
-		let ready_notifier = ready_notifier.clone();
-		let project_dirs = project_dirs.clone();
-		let cli_args = cli_args.clone();
-		move || bevy_loop(ready_notifier, project_dirs, cli_args)
-	});
-	ready_notifier.notified().await;
-	let mut startup_children = project_dirs
-		.as_ref()
-		.map(|project_dirs| launch_start(&cli_args, project_dirs))
-		.unwrap_or_default();
-	let return_value = io_loop.await;
+	let startup_dirs = project_dirs.clone();
+	let startup_args = cli_args.clone();
+	let (exit, startup_children) = event_loop::run(
+		|ready| bevy_loop(ready, cli_args),
+		move || {
+			startup_dirs
+				.as_ref()
+				.map(|dirs| launch_start(&startup_args, dirs))
+				.unwrap_or_default()
+		},
+	)
+	.await?;
 	info!("Stopping...");
 	if let Some(project_dirs) = project_dirs {
 		save_session(&project_dirs).await;
 	}
-	for mut startup_child in startup_children.drain(..) {
+	for mut startup_child in startup_children.into_iter().flatten() {
 		// TODO: somehow send SIGTERM instead, we really don't want to send SIGKILL, as that doesn't
 		// allow for any cleanup
 		// only SIGKILL after a while
@@ -267,8 +266,9 @@ async fn main() -> Result<AppExit, JoinError> {
 	drop(keymap_store);
 	drop(cam_interface);
 	drop(server_interface);
+	let exit = exit.unwrap_or_else(|panic| std::panic::resume_unwind(panic));
 	info!("Cleanly shut down Stardust");
-	return_value
+	Ok(exit)
 }
 
 #[derive(ScheduleLabel, Hash, Debug, PartialEq, Eq, Clone, Copy)]
@@ -284,11 +284,7 @@ pub fn vk_device_exts() -> Vec<&'static std::ffi::CStr> {
 	}
 	exts
 }
-fn bevy_loop(
-	ready_notifier: Arc<Notify>,
-	_project_dirs: Option<ProjectDirs>,
-	args: CliArgs,
-) -> AppExit {
+fn bevy_loop(ready: oneshot::Sender<()>, args: CliArgs) -> AppExit {
 	let mut app = App::new();
 	app.insert_resource(OxrManualGraphicsConfig {
 		fallback_backend: GraphicsBackend::Vulkan(()),
@@ -356,9 +352,9 @@ fn bevy_loop(
 		|| std::env::var("WAYLAND_DISPLAY").is_ok_and(|s| !s.is_empty()))
 		&& !args.xr_only
 	{
-		let mut plugin = WinitPlugin::<WakeUp>::default();
-		plugin.run_on_any_thread = true;
-		plugins = plugins.add(plugin).disable::<ScheduleRunnerPlugin>();
+		plugins = plugins
+			.add(WinitPlugin::<WakeUp>::default())
+			.disable::<ScheduleRunnerPlugin>();
 		plugins = if args.spectator {
 			plugins.add(SpectatorCameraPlugin)
 		} else if args.force_flatscreen {
@@ -509,8 +505,11 @@ fn bevy_loop(
 
 	// feature plugins
 	app.add_plugins(FieldDebugGizmoPlugin);
+	let mut ready = Some(ready);
 	app.add_systems(PostStartup, move || {
-		ready_notifier.notify_waiters();
+		if let Some(ready) = ready.take() {
+			ready.send(()).expect("startup task stopped before PostStartup");
+		}
 	});
 	app.add_observer(cam_settings);
 	if args.aabb_debug {
