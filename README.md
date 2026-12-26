@@ -9,3 +9,5 @@ Stardust XR is a display server for VR and AR headsets on Linux-based systems. [
 An install guide for a full working Stardust setup can found here: https://stardustxr.org/docs/telescope/install
 
 Development build instructions can be found here: https://stardustxr.org/docs/dev-setup/dev
+
+On macOS, use `nix develop .#keymap` to provide the pinned XKB rules for local development. The shell sets `XKB_CONFIG_ROOT` to the rules selected by this repository’s `flake.lock`.

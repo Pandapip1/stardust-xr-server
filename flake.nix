@@ -88,6 +88,15 @@
           };
         };
       flake = {
+        devShells = nixpkgs.lib.genAttrs nixpkgs.lib.platforms.darwin (system: {
+          keymap =
+            let
+              pkgs = nixpkgs.legacyPackages.${system};
+            in
+            pkgs.mkShell {
+              XKB_CONFIG_ROOT = "${pkgs.xkeyboard-config}/share/X11/xkb";
+            };
+        });
         herculesCI.ciSystems = [ "x86_64-linux" ];
         effects =
           let
